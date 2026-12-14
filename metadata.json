@@ -1,0 +1,9 @@
+{
+  "uuid": "f5vpn-indicator@kefahi.github.io",
+  "name": "Zain VPN",
+  "description": "Top-bar indicator for the Zain F5 VPN (openconnect-f5-zain.service): a blue icon when the tunnel is up, red when it is down, amber while connecting or disconnecting. The menu connects (runs f5vpn-zain up, which pulls the current browser session cookie from Chrome), disconnects, and opens the F5 portal so a dead session can be refreshed with a fresh Duo login before reconnecting.",
+  "shell-version": [
+    "51"
+  ],
+  "url": "https://github.com/kefahi/f5vpn-indicator"
+}
