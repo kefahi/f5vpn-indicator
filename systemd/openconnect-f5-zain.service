@@ -3,29 +3,25 @@ Description=OpenConnect F5 VPN - Zain (remotevpn.iq.zain.com)
 Documentation=man:openconnect(8)
 After=network-online.target
 Wants=network-online.target
-# Pop a desktop notification when the tunnel gives up (needs a fresh cookie).
+# One desktop notification when the tunnel goes down (it needs a fresh cookie).
+# NB: OnFailure= fires on every failed activation, so the unit must not auto-restart
+# (see Restart=no below) or each retry would pop another notification.
 OnFailure=openconnect-f5-zain-notify.service
-# A rejected/expired cookie makes openconnect exit at once; don't hot-loop on it.
-StartLimitIntervalSec=120
-StartLimitBurst=4
 
 [Service]
 Type=exec
 # The session cookie is obtained interactively in the browser (AD + Duo) and
 # written root-only to tmpfs by `f5vpn-zain up`. Read it via a shell redirect
 # (robust; the StandardInput=file: route gave "fgets (stdin): No such file or
-# directory"). openconnect holds the cookie in memory and auto-reconnects
-# (keepalive + DPD) across network drops with NO re-auth. If the server session
-# expires the cookie is rejected and openconnect exits -> re-run `f5vpn-zain up`
-# with a fresh browser cookie.
+# directory"). openconnect holds the cookie in memory and rides out network
+# drops on its own (keepalive + DPD + --reconnect-timeout) with NO re-auth, so
+# it only exits when the server session is genuinely dead -- which a restart
+# can't fix without a fresh browser cookie. So we do NOT auto-restart: the unit
+# fails once, fires a single notification, and you reconnect with `f5vpn-zain up`.
 ExecStartPre=/usr/bin/test -s /run/openconnect-f5-zain/cookie
 ExecStart=/bin/sh -c 'exec /usr/sbin/openconnect --protocol=f5 --cookie-on-stdin --reconnect-timeout=86400 --script /etc/vpnc/vpnc-script remotevpn.iq.zain.com < /run/openconnect-f5-zain/cookie'
 KillSignal=SIGINT
-Restart=on-failure
-RestartSec=5
-# Exit 2 = "Cookie was rejected by server" (dead session). Restarting can't help
-# without a fresh browser cookie, so fail cleanly instead of hammering /my.policy.
-RestartPreventExitStatus=2
+Restart=no
 
 [Install]
 WantedBy=multi-user.target
