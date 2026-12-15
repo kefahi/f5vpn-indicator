@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+# f5vpn-zain - run the Zain F5 VPN as a system service (survives GNOME
+# logout/login; auto-reconnects across network drops) using OpenConnect.
+#
+# Zain's F5 logon uses Duo inside a browser iframe + page JavaScript, which a
+# non-browser client cannot drive. So you AUTHENTICATE IN YOUR BROWSER (AD +
+# Duo, exactly as usual) and hand the resulting session cookie to this script,
+# which runs the tunnel headless under systemd. Redo `up` with a fresh cookie
+# when the F5 session expires (service goes inactive).
+#
+#   1) Log in at https://remotevpn.iq.zain.com/ in your browser (Duo and all).
+#   2) Copy the value of the MRHSession cookie:
+#        DevTools (F12) > Application > Cookies > remotevpn.iq.zain.com
+#        > MRHSession > copy Value.  (It is HttpOnly, so `document.cookie`
+#        in the console will NOT show it - use the Application tab.)
+#   3) f5vpn-zain up '<MRHSession value>'
+#
+#   f5vpn-zain up <cookie> | down | status | help
+set -euo pipefail
+
+HOST="remotevpn.iq.zain.com"
+UNIT="openconnect-f5-zain.service"
+RUNDIR="/run/openconnect-f5-zain"
+COOKIE="$RUNDIR/cookie"
+
+case "${1:-}" in
+  up)
+    raw="${2:-}"
+    if [ -z "$raw" ]; then
+      raw="$(python3 - <<'PY'
+import glob, os, shutil, sqlite3, sys, tempfile, secretstorage
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+from cryptography.hazmat.primitives import padding, hashes
+from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+
+bus = secretstorage.dbus_init()
+coll = secretstorage.get_default_collection(bus)
+pw = b"peanuts"
+for item in coll.get_all_items():
+    if item.get_label() == "Chrome Safe Storage":
+        pw = item.get_secret()
+        break
+
+key = PBKDF2HMAC(algorithm=hashes.SHA1(), length=16, salt=b"saltysalt", iterations=1).derive(pw)
+best = None
+for db in sorted(glob.glob(os.path.expanduser("~/.config/google-chrome/*/Cookies"))):
+    with tempfile.NamedTemporaryFile() as tmp:
+        shutil.copy2(db, tmp.name)
+        conn = sqlite3.connect(tmp.name)
+        rows = conn.execute(
+            "SELECT encrypted_value, last_access_utc FROM cookies WHERE host_key='remotevpn.iq.zain.com' AND name='MRHSession'"
+        ).fetchall()
+        conn.close()
+        for enc, ts in rows:
+            if best is None or ts > best[0]:
+                best = (ts, enc)
+
+if not best:
+    sys.exit(1)
+
+enc = best[1]
+if enc[:3] in (b"v10", b"v11"):
+    cipher = Cipher(algorithms.AES(key), modes.CBC(b" " * 16))
+    dec = cipher.decryptor().update(enc[3:]) + cipher.decryptor().finalize()
+    unpadder = padding.PKCS7(128).unpadder()
+    val = unpadder.update(dec) + unpadder.finalize()
+    # Chrome >=130 prefixes 32-byte SHA256(host_key) before the cookie value
+    if len(val) > 32 and not all(32 <= b < 127 for b in val[:32]):
+        val = val[32:]
+    print(val.decode("utf-8", errors="ignore"))
+else:
+    print(enc.decode("utf-8", errors="ignore"))
+PY
+      )" || true
+    fi
+    if [ -z "$raw" ]; then
+      echo "no MRHSession cookie found in Chrome; log in at https://$HOST/ first or pass it manually" >&2
+      exit 2
+    fi
+    # Accept a bare value, 'MRHSession=value', or a whole copied cookie string.
+    val="${raw#MRHSession=}"; val="${val%%;*}"
+    sudo install -d -m 700 "$RUNDIR"
+    printf '%s\n' "$val" | sudo tee "$COOKIE" >/dev/null
+    sudo chmod 600 "$COOKIE"
+    # SELinux: openconnect runs confined as vpnc_t and may only read vpnc_var_run_t.
+    # A persistent fcontext rule maps this dir to that type; apply it to the new file.
+    sudo restorecon -RF "$RUNDIR" 2>/dev/null || true
+    # Clear any prior start-limit-hit/failed state, or `start` is refused silently.
+    sudo systemctl reset-failed "$UNIT" 2>/dev/null || true
+    echo ">> starting $UNIT ..."
+    sudo systemctl start "$UNIT"
+    sleep 2
+    exec "$0" status
+    ;;
+  down)
+    sudo systemctl stop "$UNIT" 2>/dev/null || true
+    sudo systemctl reset-failed "$UNIT" 2>/dev/null || true
+    sudo rm -f "$COOKIE" 2>/dev/null || true
+    echo ">> stopped."
+    ;;
+  status)
+    if systemctl is-active --quiet "$UNIT"; then
+      echo "service: active"
+    else
+      echo "service: inactive  (logs: journalctl -u $UNIT -n 20 --no-pager)"
+    fi
+    ip -br addr show tun0 2>/dev/null || echo "tun0: (down)"
+    ;;
+  help|"")
+    sed -n '2,16p' "$0" | sed 's/^#\s\{0,1\}//'
+    ;;
+  *)
+    echo "usage: f5vpn-zain {up <cookie>|down|status|help}" >&2
+    exit 2
+    ;;
+esac

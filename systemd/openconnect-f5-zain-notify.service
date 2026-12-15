@@ -1,0 +1,11 @@
+[Unit]
+Description=Desktop notification when the Zain F5 VPN drops
+# Fired via OnFailure= from openconnect-f5-zain.service (i.e. when the tunnel
+# gives up: rejected/expired cookie, or network down past the restart burst).
+
+[Service]
+Type=oneshot
+User=kefah
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus
+Environment=XDG_RUNTIME_DIR=/run/user/1000
+ExecStart=/usr/bin/notify-send -u critical -a "Zain VPN" -i network-vpn-disconnected-symbolic "Zain VPN disconnected" "The F5 session ended. Reconnect:  f5vpn-zain up '<fresh MRHSession>'"
