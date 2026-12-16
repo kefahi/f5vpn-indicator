@@ -2,10 +2,12 @@
 //
 // Zain F5 VPN indicator. A top-bar icon that is BLUE when the tunnel
 // (openconnect-f5-zain.service) is up, RED when it is down, and AMBER while a
-// connect/disconnect is in flight. The menu runs the existing `f5vpn-zain`
-// helper to connect (it pulls the current MRHSession cookie from Chrome on its
-// own) or disconnect, and opens the F5 portal so a fully dead server session
-// can be refreshed with a browser Duo login before reconnecting.
+// connect/disconnect is in flight. When the tunnel dies because the session cookie expired, the
+// icon stays red but the menu says so (told apart from a plain stop by reading the unit's journal).
+// The menu runs the existing `f5vpn-zain` helper to connect (it pulls the current MRHSession cookie
+// from Chrome on its own) or disconnect, and opens the F5 portal in Chrome's active profile — not
+// the default browser — so a dead server session can be refreshed with a Duo login before
+// reconnecting.
 //
 // Status is read UNPRIVILEGED with `systemctl is-active` (polled, plus on every
 // network change). Connect/disconnect go through `f5vpn-zain`, whose internal
@@ -27,10 +29,19 @@ const PORTAL = 'https://remotevpn.iq.zain.com/';
 // Absolute paths: a gnome-shell subprocess does not get /usr/sbin on PATH.
 const SYSTEMCTL = '/usr/sbin/systemctl';
 const IP = '/usr/sbin/ip';
+const JOURNALCTL = '/usr/bin/journalctl';
 const SH = '/bin/sh';
 const HELPER = '/home/kefah/.local/bin/f5vpn-zain';
 // f5vpn-zain itself calls restorecon (/usr/sbin) and sudo, so give it a full PATH.
 const SHELL_PATH = 'PATH=/usr/sbin:/usr/bin:/sbin:/bin';
+
+// The login portal opens in Chrome, not the default browser (Firefox here): the `f5vpn-zain`
+// helper pulls the refreshed MRHSession cookie from Chrome, so the login must land there. First
+// executable wins; a gnome-shell subprocess lacks /usr/sbin on PATH, so list absolute paths.
+const CHROME_BINS = [
+    '/usr/sbin/google-chrome-stable', '/usr/bin/google-chrome-stable',
+    '/usr/sbin/google-chrome', '/usr/bin/google-chrome',
+];
 
 const POLL_S = 6;        // routine status poll
 const SETTLE_S = 2;      // debounce after a network change
@@ -40,11 +51,13 @@ const WATCH_TICKS = 12;  // ...for ~24 s, to catch a cookie the server rejects a
 const ICON = {
     connected: 'network-vpn-symbolic',
     disconnected: 'network-vpn-disconnected-symbolic',
+    expired: 'network-vpn-disconnected-symbolic',
     working: 'network-vpn-acquiring-symbolic',
 };
 const COLOR = {
     connected: '#3584e4',    // blue
     disconnected: '#e01b24', // red
+    expired: '#e01b24',      // red — session died; distinguished by the menu label, not colour
     working: '#f6d32d',      // amber
 };
 
@@ -131,9 +144,29 @@ class F5VpnIndicator extends PanelMenu.Button {
             this._render('working', 'Connecting…');
         } else if (state === 'deactivating') {
             this._render('working', 'Disconnecting…');
+        } else if (state === 'failed') {
+            // Tell an expired-session failure (needs a fresh browser login) apart from a plain stop.
+            const why = await this._diagnoseFailure();
+            if (this._busy)
+                return;
+            if (why === 'expired')
+                this._render('expired', 'Session expired — use “Log in (browser)…”');
+            else
+                this._render('disconnected', 'Disconnected (failed — see journal)');
         } else {
             this._render('disconnected', 'Disconnected');
         }
+    }
+
+    // When the unit is `failed`, read its recent journal (an unprivileged read works for this unit
+    // on this host) to see whether it died from an expired/rejected session cookie: the F5 answers
+    // an unauthenticated tunnel request with `302 Found` (openconnect then logs the misleading
+    // "Creating SSL connection failed / Unknown error"), and reaps a mid-session cookie with `504` /
+    // "Cookie is no longer valid". All of these mean: log in again in the browser, then reconnect.
+    async _diagnoseFailure() {
+        const r = await run([JOURNALCTL, '-u', UNIT, '-n', '25', '--no-pager', '-o', 'cat']);
+        return /302 Found|Cookie is no longer valid|\b504\b/.test(r.stdout || '')
+            ? 'expired' : 'failed';
     }
 
     async _showIp() {
@@ -148,7 +181,7 @@ class F5VpnIndicator extends PanelMenu.Button {
         this._icon.set_style(`color: ${COLOR[kind]};`);
         this._status.label.text = text;
         // Offer only the move that makes sense; hide both while a change is in flight.
-        this._connectItem.visible = kind === 'disconnected';
+        this._connectItem.visible = kind === 'disconnected' || kind === 'expired';
         this._disconnectItem.visible = kind === 'connected';
     }
 
@@ -196,12 +229,44 @@ class F5VpnIndicator extends PanelMenu.Button {
         this._watch();
     }
 
+    // Open the login portal in Chrome's currently-active profile (not the default browser), because
+    // the cookie handoff reads Chrome. Clear error if Chrome isn't found — no silent wrong-browser.
     _portal() {
-        try {
-            Gio.AppInfo.launch_default_for_uri(PORTAL, null);
-        } catch (e) {
-            Main.notifyError('Zain VPN', `Couldn't open ${PORTAL}: ${e.message}`);
+        const chrome = CHROME_BINS.find(p => GLib.file_test(p, GLib.FileTest.IS_EXECUTABLE));
+        if (!chrome) {
+            Main.notifyError('Zain VPN',
+                `Google Chrome not found — open ${PORTAL} in Chrome to refresh the session.`);
+            return;
         }
+        try {
+            Gio.Subprocess.new(
+                [chrome, `--profile-directory=${this._activeChromeProfile()}`, PORTAL],
+                Gio.SubprocessFlags.NONE);
+        } catch (e) {
+            Main.notifyError('Zain VPN', `Couldn't open Chrome: ${e.message}`);
+        }
+    }
+
+    // The profile Chrome last used, from its Local State (e.g. 'Default', 'Profile 1'); 'Default'
+    // if it can't be read. Read fresh each click so it follows whichever profile you're using.
+    _activeChromeProfile() {
+        try {
+            const path = GLib.build_filenamev(
+                [GLib.get_user_config_dir(), 'google-chrome', 'Local State']);
+            const [ok, bytes] = GLib.file_get_contents(path);
+            if (ok) {
+                const d = JSON.parse(new TextDecoder().decode(bytes));
+                const last = d?.profile?.last_used;
+                if (typeof last === 'string' && last)
+                    return last;
+                const active = d?.profile?.last_active_profiles;
+                if (Array.isArray(active) && typeof active[0] === 'string' && active[0])
+                    return active[0];
+            }
+        } catch (e) {
+            // fall through to the default profile
+        }
+        return 'Default';
     }
 
     destroy() {
