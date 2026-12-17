@@ -1,15 +1,19 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
 // Zain F5 VPN indicator. A top-bar icon that is BLUE when the tunnel
-// (openconnect-f5-zain.service) is up, RED when it is down, and AMBER while a
-// connect/disconnect is in flight. When the tunnel dies because the session cookie expired, the
+// (openconnect-f5-zain.service) is really up, RED when it is down, and AMBER while a
+// connect/disconnect is in flight — or while the unit is still "active" but openconnect has lost
+// the tunnel and is looping to reconnect (no traffic). `systemctl is-active` alone reads that loop
+// as "up" (it keeps tun0 and its routes up while retrying), so the real tunnel health is read from
+// the unit's journal. When the tunnel dies because the session cookie expired, the
 // icon stays red but the menu says so (told apart from a plain stop by reading the unit's journal).
 // The menu runs the existing `f5vpn-zain` helper to connect (it pulls the current MRHSession cookie
 // from Chrome on its own) or disconnect, and opens the F5 portal in Chrome's active profile — not
 // the default browser — so a dead server session can be refreshed with a Duo login before
 // reconnecting.
 //
-// Status is read UNPRIVILEGED with `systemctl is-active` (polled, plus on every
+// Status is read UNPRIVILEGED with `systemctl is-active`, plus an unprivileged read of the unit's
+// journal to tell a live tunnel from a reconnect loop (polled, plus on every
 // network change). Connect/disconnect go through `f5vpn-zain`, whose internal
 // `sudo` steps are passwordless on this machine. No cookie or credential ever
 // passes through this extension.
@@ -52,12 +56,16 @@ const ICON = {
     connected: 'network-vpn-symbolic',
     disconnected: 'network-vpn-disconnected-symbolic',
     expired: 'network-vpn-disconnected-symbolic',
+    // Reconnecting uses the DISCONNECTED icon (amber), not the acquiring spinner: a dropped tunnel
+    // that is looping should read as "down (attention)", not as a transient "loading…" spinner.
+    reconnecting: 'network-vpn-disconnected-symbolic',
     working: 'network-vpn-acquiring-symbolic',
 };
 const COLOR = {
     connected: '#3584e4',    // blue
     disconnected: '#e01b24', // red
     expired: '#e01b24',      // red — session died; distinguished by the menu label, not colour
+    reconnecting: '#f6d32d', // amber — unit still active but tunnel dropped and looping to reconnect
     working: '#f6d32d',      // amber
 };
 
@@ -138,8 +146,17 @@ class F5VpnIndicator extends PanelMenu.Button {
         // is-active prints active / inactive / failed / activating / deactivating.
         const state = (r.stdout || r.stderr).trim();
         if (state === 'active') {
-            this._render('connected', 'Connected');
-            this._showIp();
+            // `active` only means openconnect is running; it keeps tun0 and its routes up even while
+            // it loops to reconnect a dropped tunnel, so read the journal to tell the two apart.
+            const health = await this._activeHealth();
+            if (this._busy)
+                return;
+            if (health === 'reconnecting') {
+                this._render('reconnecting', 'Tunnel down — openconnect reconnecting…');
+            } else {
+                this._render('connected', 'Connected');
+                this._showIp();
+            }
         } else if (state === 'activating') {
             this._render('working', 'Connecting…');
         } else if (state === 'deactivating') {
@@ -169,6 +186,25 @@ class F5VpnIndicator extends PanelMenu.Button {
             ? 'expired' : 'failed';
     }
 
+    // The unit is `active`, but is the tunnel actually carrying traffic? openconnect logs a clear
+    // success line when it (re)connects ("Connected as…/Configured as…/ESP session established") and
+    // spams a failure + "sleep Ns, remaining timeout" every ~100s while a dropped tunnel loops to
+    // reconnect. Scan the recent journal newest-first and trust whichever decisive line is latest;
+    // a failure most-recent means the tunnel is down. Heuristic, keyed to openconnect's wording.
+    async _activeHealth() {
+        const r = await run([JOURNALCTL, '-u', UNIT, '-n', '40', '--no-pager', '-o', 'cat']);
+        const lines = (r.stdout || '').split('\n');
+        const DOWN = /Failed to reconnect|Connection timed out|No route to host|SSL connection failure|Server closed connection|sleep \d+s, remaining timeout|Cookie is no longer valid/;
+        const UP = /Configured as |Connected as |ESP session established|Session authentication will expire|DTLS (?:connected|established)|CSTP connected/;
+        for (let i = lines.length - 1; i >= 0; i--) {
+            if (DOWN.test(lines[i]))
+                return 'reconnecting';
+            if (UP.test(lines[i]))
+                return 'connected';
+        }
+        return 'connected'; // active with no decisive line in view — assume up
+    }
+
     async _showIp() {
         const r = await run([IP, '-br', 'addr', 'show', 'tun0']);
         const m = r.stdout.match(/\b(\d+\.\d+\.\d+\.\d+)\b/);
@@ -182,7 +218,8 @@ class F5VpnIndicator extends PanelMenu.Button {
         this._status.label.text = text;
         // Offer only the move that makes sense; hide both while a change is in flight.
         this._connectItem.visible = kind === 'disconnected' || kind === 'expired';
-        this._disconnectItem.visible = kind === 'connected';
+        // Reconnecting: unit is up, so offer Disconnect (to stop the loop), not Connect.
+        this._disconnectItem.visible = kind === 'connected' || kind === 'reconnecting';
     }
 
     // Poll fast for a short while after an action: `systemctl start` returns as soon as openconnect
