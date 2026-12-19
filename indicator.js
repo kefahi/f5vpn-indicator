@@ -8,9 +8,10 @@
 // the unit's journal. When the tunnel dies because the session cookie expired, the
 // icon stays red but the menu says so (told apart from a plain stop by reading the unit's journal).
 // The menu runs the existing `f5vpn-zain` helper to connect (it pulls the current MRHSession cookie
-// from Chrome on its own) or disconnect, and opens the F5 portal in Chrome's active profile — not
-// the default browser — so a dead server session can be refreshed with a Duo login before
-// reconnecting.
+// from Chrome on its own, and now waits for a freshly-logged-in cookie to land + verifies the tunnel
+// really comes up before giving up) or disconnect, and opens the F5 portal in Chrome's active profile
+// — not the default browser — so a dead server session can be refreshed with a Duo login, after which
+// the tunnel reconnects on its own (no second click).
 //
 // Status is read UNPRIVILEGED with `systemctl is-active`, plus an unprivileged read of the unit's
 // journal to tell a live tunnel from a reconnect loop (polled, plus on every
@@ -240,15 +241,19 @@ class F5VpnIndicator extends PanelMenu.Button {
         this._poll();
     }
 
-    async _connect() {
+    // Bring the tunnel up via the helper, which auto-pulls the MRHSession from Chrome and now waits
+    // (up to waitS) for a freshly-logged-in cookie to land, verifying the tunnel really comes up
+    // before returning. A longer waitS is used right after opening the login portal, to give Duo
+    // time; the default suits a plain Connect click once you've already logged in.
+    async _connect(waitS = 60, label = 'Connecting…') {
         if (this._busy)
             return;
         this._busy = true;
-        this._render('working', 'Connecting…');
-        const r = await run([SH, '-c', `${SHELL_PATH} exec ${HELPER} up`]);
+        this._render('working', label);
+        const r = await run([SH, '-c', `${SHELL_PATH} F5_UP_WAIT=${waitS} exec ${HELPER} up`]);
         this._busy = false;
         if (!r.ok) {
-            // Most likely: no fresh cookie in Chrome. Point at the browser-login item.
+            // Most likely: no fresh cookie in Chrome yet. Point at the browser-login item.
             const line = (r.stderr || r.stdout).trim().split('\n').filter(Boolean).pop();
             Main.notifyError('Zain VPN',
                 line || 'Connect failed — log in in the browser to refresh the session, then retry.');
@@ -281,7 +286,13 @@ class F5VpnIndicator extends PanelMenu.Button {
                 Gio.SubprocessFlags.NONE);
         } catch (e) {
             Main.notifyError('Zain VPN', `Couldn't open Chrome: ${e.message}`);
+            return;
         }
+        // Hands-free recovery: once you finish the browser login (Duo and all), the tunnel should
+        // come back on its own. The helper patiently waits for Chrome to flush the new MRHSession
+        // and only connects when a fresh cookie lands, so kick it off now with a generous window
+        // rather than making you click Connect afterwards.
+        this._connect(150, 'Log in in Chrome — connecting automatically when ready…');
     }
 
     // The profile Chrome last used, from its Local State (e.g. 'Default', 'Profile 1'); 'Default'

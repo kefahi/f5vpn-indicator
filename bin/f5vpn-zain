@@ -15,7 +15,15 @@
 #        in the console will NOT show it - use the Application tab.)
 #   3) f5vpn-zain up '<MRHSession value>'
 #
-#   f5vpn-zain up <cookie> | down | status | help
+#   f5vpn-zain up [cookie] | down | status | help
+#
+# `up` with no cookie auto-pulls the current MRHSession from Chrome. It now also
+# SELF-HEALS the race where, right after a fresh browser login, Chrome has not yet
+# written the new cookie to disk: `up` verifies the tunnel actually comes up and, if
+# the server rejects the cookie (302), waits for the on-disk value to CHANGE (the
+# flush) and retries the fresh one — up to F5_UP_WAIT seconds (default 60). Only a
+# changed value triggers a real connect, so a dead cookie is never retried in a tight
+# loop against the server.
 set -euo pipefail
 
 HOST="remotevpn.iq.zain.com"
@@ -23,11 +31,12 @@ UNIT="openconnect-f5-zain.service"
 RUNDIR="/run/openconnect-f5-zain"
 COOKIE="$RUNDIR/cookie"
 
-case "${1:-}" in
-  up)
-    raw="${2:-}"
-    if [ -z "$raw" ]; then
-      raw="$(python3 - <<'PY'
+# Echo the current MRHSession cookie VALUE from Chrome's on-disk store, or nothing.
+# Chrome persists the session cookie to disk but LAZILY, so just after a browser login
+# this can still return the OLD value for a second or two — which is why `up` waits for
+# it to change. Always exits 0 (missing cookie => empty output, not an error).
+_pull_cookie() {
+  python3 - <<'PY' 2>/dev/null || true
 import glob, os, shutil, sqlite3, sys, tempfile, secretstorage
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives import padding, hashes
@@ -71,26 +80,92 @@ if enc[:3] in (b"v10", b"v11"):
 else:
     print(enc.decode("utf-8", errors="ignore"))
 PY
-      )" || true
+}
+
+# Normalise a bare value / 'MRHSession=value' / whole copied cookie string to the value.
+_norm() { local r="${1:-}"; r="${r#MRHSession=}"; printf '%s' "${r%%;*}"; }
+
+# Install the cookie root-only (SELinux-labelled vpnc_var_run_t via restorecon) and
+# (re)start the unit. Always returns 0; the real outcome is read by _verify_live.
+_start_with() {
+  local val="$1"
+  sudo install -d -m 700 "$RUNDIR"
+  printf '%s\n' "$val" | sudo tee "$COOKIE" >/dev/null
+  sudo chmod 600 "$COOKIE"
+  sudo restorecon -RF "$RUNDIR" 2>/dev/null || true
+  sudo systemctl reset-failed "$UNIT" 2>/dev/null || true
+  sudo systemctl start "$UNIT" 2>/dev/null || true
+}
+
+_stop_quiet() {
+  sudo systemctl stop "$UNIT" 2>/dev/null || true
+  sudo systemctl reset-failed "$UNIT" 2>/dev/null || true
+}
+
+# 0 if the tunnel really came up, 1 if openconnect bailed (a rejected/expired cookie) or
+# no tunnel. `systemctl start` returns the moment openconnect execs, but a bad cookie is
+# only rejected a second or two later (the unit then goes inactive); a good one logs
+# "Got Legacy IP"/"Configured as". Journal read is unprivileged on this host.
+_verify_live() {
+  local i
+  for i in 1 2 3 4 5 6 7 8; do
+    systemctl is-active --quiet "$UNIT" || return 1
+    if journalctl -u "$UNIT" -n 15 --no-pager -o cat 2>/dev/null \
+         | grep -qE 'Configured as |Got Legacy IP|ESP session established|CSTP connected'; then
+      return 0
     fi
-    if [ -z "$raw" ]; then
+    sleep 1
+  done
+  # Active after the window but no explicit success line seen: accept only if tun0 has an IP.
+  if systemctl is-active --quiet "$UNIT" \
+       && ip -br addr show tun0 2>/dev/null | grep -qE '([0-9]{1,3}\.){3}[0-9]{1,3}'; then
+    return 0
+  fi
+  return 1
+}
+
+case "${1:-}" in
+  up)
+    manual="${2:-}"
+    WAIT="${F5_UP_WAIT:-60}"
+
+    if [ -n "$manual" ]; then
+      # A manually supplied cookie: one attempt (a pasted value won't change on retry).
+      val="$(_norm "$manual")"
+      [ -n "$val" ] || { echo "empty cookie value." >&2; exit 2; }
+      _start_with "$val"
+      if _verify_live; then echo ">> connected."; exec "$0" status; fi
+      _stop_quiet
+      echo ">> the server rejected that cookie (expired?). Log in at https://$HOST/ and try again." >&2
+      "$0" status || true
+      exit 1
+    fi
+
+    echo ">> connecting (pulling MRHSession from Chrome; waiting up to ${WAIT}s for a fresh login to land)…"
+    deadline=$(( $(date +%s) + WAIT ))
+    last_failed="" ; tried_any=0 ; val=""
+    while :; do
+      val="$(_norm "$(_pull_cookie)")"
+      if [ -n "$val" ] && [ "$val" != "$last_failed" ]; then
+        tried_any=1
+        _start_with "$val"
+        if _verify_live; then echo ">> connected."; exec "$0" status; fi
+        last_failed="$val"
+        _stop_quiet
+        echo ">> that cookie was rejected; waiting for a fresh browser login to flush…"
+      fi
+      [ "$(date +%s)" -lt "$deadline" ] || break
+      sleep 3
+    done
+
+    if [ "$tried_any" -eq 0 ]; then
       echo "no MRHSession cookie found in Chrome; log in at https://$HOST/ first or pass it manually" >&2
+      "$0" status || true
       exit 2
     fi
-    # Accept a bare value, 'MRHSession=value', or a whole copied cookie string.
-    val="${raw#MRHSession=}"; val="${val%%;*}"
-    sudo install -d -m 700 "$RUNDIR"
-    printf '%s\n' "$val" | sudo tee "$COOKIE" >/dev/null
-    sudo chmod 600 "$COOKIE"
-    # SELinux: openconnect runs confined as vpnc_t and may only read vpnc_var_run_t.
-    # A persistent fcontext rule maps this dir to that type; apply it to the new file.
-    sudo restorecon -RF "$RUNDIR" 2>/dev/null || true
-    # Clear any prior start-limit-hit/failed state, or `start` is refused silently.
-    sudo systemctl reset-failed "$UNIT" 2>/dev/null || true
-    echo ">> starting $UNIT ..."
-    sudo systemctl start "$UNIT"
-    sleep 2
-    exec "$0" status
+    echo ">> gave up after ${WAIT}s — Chrome's MRHSession is still being rejected. Log in again at https://$HOST/ (Duo), then reconnect." >&2
+    "$0" status || true
+    exit 1
     ;;
   down)
     sudo systemctl stop "$UNIT" 2>/dev/null || true
@@ -110,7 +185,7 @@ PY
     sed -n '2,16p' "$0" | sed 's/^#\s\{0,1\}//'
     ;;
   *)
-    echo "usage: f5vpn-zain {up <cookie>|down|status|help}" >&2
+    echo "usage: f5vpn-zain {up [cookie]|down|status|help}" >&2
     exit 2
     ;;
 esac
